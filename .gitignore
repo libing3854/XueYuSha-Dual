@@ -1,0 +1,10 @@
+build/
+dist/
+settings.ini
+verify.txt
+dual-check.txt
+dual.png
+smoke.txt
+preview.png
+*.tmp
+*.user
