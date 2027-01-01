@@ -11,6 +11,7 @@ namespace Xys {
 internal sealed class MonitorInfo {
     public Rectangle Area;
     public string Id,Name,Port;
+    internal string InterfacePath; // In-memory equality only, excluded from diagnostics.
     public bool Main;
     public uint Scale;
     public bool Tablet { get { return Id.StartsWith("HAT") || Name.ToLowerInvariant().Contains("kamvas"); } }
@@ -29,6 +30,7 @@ internal sealed class MonitorInfo {
             if(Native.EnumDisplayDevices(s.DeviceName,0,ref dd,1)) {
                 string[] ids=dd.Id.Split('#');
                 if(ids.Length>=3) {
+                    m.InterfacePath=dd.Id;
                     m.Name=m.Id=ids[1];
                     try {
                         var edid=Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\DISPLAY\"+
