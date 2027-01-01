@@ -12,10 +12,12 @@ internal sealed class NativeSwitch {
     int pendingButton,corrections;
     long pendingAt,menuUntil,correctionStart;
     bool nativeMenu;
-    long penDownAt,physicalDownAt,lastFailureAt;
+    long penDownAt,physicalDownAt,lastFailureAt,cooldownUntil;
     int unconfirmed,unanswered;
     public int Recovered { get; private set; }
-    public bool ClickFailure { get { return unanswered>=3; } }
+    public int Cooldowns;
+    public bool CooldownNotice;
+    public bool CoolingDown(long now) { return now<cooldownUntil; }
     public bool NeedsButtonCheck(long now) {
         return (penButtons!=0 && now>=pressureUntil && now-penDownAt>=600) ||
                ((blockedButtons|nativeButtons)!=0 && now-physicalDownAt>=250);
@@ -36,22 +38,65 @@ internal sealed class NativeSwitch {
         pendingButton&=blockedButtons;
         TransferredButton&=nativeButtons;
     }
-    public int Transfers,Repairs;
+    public int Transfers,Repairs,MenuYields;
     public int TransferredButton { get; private set; }
     public bool Conflict { get; private set; }
     public bool Tracking { get { return nativeButtons!=0 || menuUntil!=0 || nativeMenu; } }
     public bool Protected(long now) { return nativeButtons!=0 || nativeMenu || now<menuUntil; }
     public Point Anchor { get; private set; }
     public bool Parked { get; private set; }
-    public long LastPhysical;
+    public bool MouseHeld { get { return (nativeButtons|blockedButtons|TransferredButton)!=0; } }
+    public bool Busy(long now) {
+        return MouseHeld || pendingButton!=0 || blockedPen!=0 || Drawing(now);
+    }
+    // A native drag belongs to Windows. We may stop observing it, but must
+    // never synthesize its release or rearm until both sources report up.
+    public bool CanYieldNative(long now) {
+        return !Conflict && !Drawing(now) && blockedPen==0 && blockedButtons==0 &&
+            pendingButton==0 && TransferredButton==0 && unconfirmed==0;
+    }
+    public void ExpireMotion(long now) {
+        if(now-moveAt>100) waitingMove=false;
+        if(now-wheelAt>100) waitingWheel=false;
+    }
+    public void PauseIdle(bool yieldNative=false) {
+        if(yieldNative) nativeButtons=0;
+        waitingMove=waitingWheel=nativeMenu=false;
+        menuUntil=mouseUntil=0;
+        corrections=0;
+        Parked=true;
+    }
     public int Presses,Blocked,Returns;
+    public int ReturnPercent=100,MarkerPercent=100;
+    long carryX,carryY;
+    void Advance(int dx,int dy,bool preview) {
+        int percent=preview?MarkerPercent:ReturnPercent;
+        long x=(long)dx*percent+(preview?carryX:0),y=(long)dy*percent+(preview?carryY:0);
+        carryX=preview?x%100:0; carryY=preview?y%100:0;
+        Anchor=new Point((int)Math.Max(main.Left,Math.Min(main.Right-1,Anchor.X+x/100)),
+                         (int)Math.Max(main.Top,Math.Min(main.Bottom-1,Anchor.Y+y/100)));
+    }
+    // Passive mode never withholds a system event. The cursor has already
+    // moved when this raw packet arrives, so never add deltas on the main screen.
+    public bool RememberMove(Device d,Point cursor,long now,int held,bool penUp,Func<Point,bool> position) {
+        if(d.Handle!=source || d.Pen || d.Absolute || d.Buttons!=0 || held!=0 || d.LastFlags!=0 ||
+           (d.DX==0 && d.DY==0) || !penUp || Drawing(now)) return false;
+        if(main.Contains(cursor)) { Anchor=cursor; Parked=false; return false; }
+        if(!tablet.Contains(cursor)) return false;
+        Parked=true;
+        Point old=Anchor;
+        Advance(d.DX,d.DY,false);
+        if(!position(Anchor)) { Anchor=old; return false; }
+        Returns++; Parked=false;
+        return true;
+    }
     public NativeSwitch(Rectangle primary,Rectangle display,Point cursor,IntPtr device) {
         main=primary; tablet=display; source=device;
         Parked=!main.Contains(cursor);
         Anchor=Parked ? Sample.Map(main,0.5,0.5) : cursor;
     }
-    public void Contact(bool down,long now) {
-        pressureUntil=down?now+250:0;
+    public void Contact(bool down,long now,bool requireRelease=false) {
+        pressureUntil=down?(requireRelease?long.MaxValue:now+250):0;
         if(down) pendingButton=0;
     }
     public bool Drawing(long now) { return penButtons!=0 || now<pressureUntil; }
@@ -73,7 +118,16 @@ internal sealed class NativeSwitch {
         }
         if(!Parked && Protected(now) && tablet.Contains(cursor) && !Drawing(now)) {
             if(now-correctionStart>=250) { corrections=0; correctionStart=now; }
-            if(++corrections>4) { Conflict=true; return; }
+            if(++corrections>4) {
+                // A held drag still needs the fail-open safety path. Once the
+                // mouse is up, leave the cursor to the pen and keep the anchor.
+                if(nativeButtons!=0) { Conflict=true; return; }
+                MenuYields++;
+                nativeMenu=false;
+                menuUntil=mouseUntil=0;
+                Parked=true;
+                return;
+            }
             if(position(Anchor)) { Repairs++; return; }
         }
         Observe(cursor);
@@ -100,18 +154,27 @@ internal sealed class NativeSwitch {
         return false;
     }
     // true = withhold, false = leave the original event in the Windows input stream.
-    public bool Filter(Stroke e,int flags,uint tag,long now) {
+    public bool Filter(Stroke e,int flags,uint tag,long now,InputHealth health=null) {
         if((flags&1)!=0 && tag==WindowInteraction.OwnTag) return false;
         if((tag&0xffffff80u)==0xff515780u) return false;
         if((tag&0xffffff80u)==0xff515700u || (flags&1)!=0) return Pen(e,now);
         int b=e.Button;
         if(b==0 && e.Message!=512 && e.Message!=522) return false;
-        LastPhysical=now;
+        if(health!=null) {
+            bool native=b!=0 && main.Contains(e.At) && !Drawing(now) && blockedButtons==0 &&
+                TransferredButton==0 && (e.Down?nativeButtons==0:nativeButtons==b);
+            health.Record(false,e.Message,now,MouseHeld,native);
+        }
         if(b!=0 && !e.Down) {
             if((blockedButtons&b)!=0) {
-                if((unconfirmed&b)!=0) {
+                if((unconfirmed&b)!=0 && !CoolingDown(now)) {
                     unanswered=now-lastFailureAt<=4000?unanswered+1:1;
                     lastFailureAt=now;
+                    if(unanswered>=3) {
+                        unanswered=unconfirmed=pendingButton=0;
+                        cooldownUntil=now+2000;
+                        Cooldowns++; CooldownNotice=true;
+                    }
                 }
                 unconfirmed&=~b;
                 blockedButtons&=~b; pendingButton=0; return true;
@@ -135,11 +198,13 @@ internal sealed class NativeSwitch {
         }
         if(Parked || (Drawing(now) && nativeButtons==0) || blockedButtons!=0) {
             if(e.Down) {
-                // Do not count intentional protection during a confirmed stroke.
-                if(now>=pressureUntil && (penButtons==0 || now-penDownAt>=600))
+                // Decide eligibility at down, even if the raw packet or up
+                // arrives after the pause. Keep pairing all withheld ups.
+                bool eligible=!CoolingDown(now);
+                if(eligible && now>=pressureUntil && (penButtons==0 || now-penDownAt>=600))
                     unconfirmed|=b;
                 else unconfirmed&=~b;
-                pendingButton=Parked && !Drawing(now) && nativeButtons==0 && blockedButtons==0 && blockedPen==0?b:0;
+                pendingButton=eligible && Parked && !Drawing(now) && nativeButtons==0 && blockedButtons==0 && blockedPen==0?b:0;
                 pendingAt=now;
                 blockedButtons|=b; Blocked++;
             }
@@ -158,10 +223,14 @@ internal sealed class NativeSwitch {
     // only until the corresponding physical up. Never queue across a stroke.
     public bool Pending(int b,long now) {
         return b!=0 && pendingButton==b && blockedButtons==b && nativeButtons==0 &&
-            !Drawing(now) && now>=pendingAt && now-pendingAt<=60;
+            !Drawing(now) && !CoolingDown(now) && now>=pendingAt && now-pendingAt<=60;
     }
     public bool CanTransferFrom(Point cursor) {
         return Parked && (tablet.Contains(cursor) || cursor==Anchor);
+    }
+    public bool MovementMatches(Point requested,Point actual) {
+        return main.Contains(requested) && main.Contains(actual) &&
+            Math.Abs((long)actual.X-requested.X)<=2 && Math.Abs((long)actual.Y-requested.Y)<=2;
     }
     public void TryPress(Device mouse,long now,Point? visible,Func<Point,int,bool> transfer,Action<int> release) {
         int b=pendingButton;
@@ -194,8 +263,7 @@ internal sealed class NativeSwitch {
             bool authorized=waitingMove && now-moveAt<=100;
             waitingMove=false;
             if(authorized || (Parked && Drawing(now))) {
-                Anchor=new Point((int)Math.Max(main.Left,Math.Min(main.Right-1,(long)Anchor.X+mouse.DX)),
-                    (int)Math.Max(main.Top,Math.Min(main.Bottom-1,(long)Anchor.Y+mouse.DY)));
+                Advance(mouse.DX,mouse.DY,Drawing(now));
                 if(authorized && !Drawing(now) && blockedButtons==0 && position(Anchor)) {
                     Parked=false; mouseUntil=now+180; Returns++;
                 }

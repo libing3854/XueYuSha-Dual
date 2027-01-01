@@ -8,7 +8,6 @@ internal sealed class MouseSeat {
     readonly Rectangle area;
     readonly IntPtr source;
     public Point Position { get; private set; }
-    public long LastRaw;
     public int Reports;
     bool dirty;
     public MouseSeat(Rectangle monitor,Point start,IntPtr handle) {
@@ -16,7 +15,7 @@ internal sealed class MouseSeat {
     }
     public bool Accept(Device d,Action<Stroke> output) {
         if(d.Handle!=source || d.Pen || d.Absolute) return false;
-        LastRaw=d.Data.Stamp; Reports++;
+        Reports++;
         if(d.DX!=0 || d.DY!=0) {
             Position=new Point((int)Math.Min(area.Right-1,Math.Max(area.X,(long)Position.X+d.DX)),
                 (int)Math.Min(area.Bottom-1,Math.Max(area.Y,(long)Position.Y+d.DY)));

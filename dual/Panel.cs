@@ -8,7 +8,7 @@ using System.Windows.Forms;
 using System.Reflection;
 
 [assembly:AssemblyTitle("雪玉纱 · 双光标分离实验")]
-[assembly:AssemblyVersion("0.7.3.0")]
+[assembly:AssemblyVersion("0.8.2.0")]
 namespace Xys.Dual {
 internal sealed class Target {
     public string Name;
@@ -89,7 +89,9 @@ internal sealed class Pad : Form {
     }
 }
 
-internal sealed class Panel : Form {
+internal sealed partial class Panel : Form {
+    internal const string VersionNumber="0.8.2",VersionLabel="雪玉纱 "+VersionNumber;
+    bool sessionEvents;
     readonly ComboBox modes=new ComboBox(),targets=new ComboBox();
     readonly Label quitHint=new Label();
     readonly Icon logo=TrayHost.LoadLogo(SystemInformation.IconSize);
@@ -108,9 +110,16 @@ internal sealed class Panel : Form {
     Rectangle primary;
     Device logitech;
     MouseSeat seat;
-    long unmatchedAt,invalidAt,raiseAt,missingHookAt;
-    string fault="";
-    bool switched { get { return mode==Mode.Switched; } }
+    long invalidAt,raiseAt;
+    LayoutReview review;
+    int layoutPauses;
+    int mousePauses;
+    GapLimit gapLimit=new GapLimit();
+    readonly Timer wakeTimer=new Timer();
+    SessionLog journal;
+    long startedAt;
+    bool remember { get { return mode==Mode.Remember; } }
+    bool switched { get { return mode==Mode.Switched || remember; } }
     bool automatic { get { return switched || mode==Mode.Desktop; } }
     bool reverse { get { return automatic || mode==Mode.NativePen; } }
     MonitorInfo screen;
@@ -133,6 +142,21 @@ internal sealed class Panel : Form {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+        bool preview=args.Contains("--preview");
+        using(var signal=preview?null:new InstanceSignal(@"Local\XueYuSha.Dual."+VersionNumber)) {
+            if(!preview && !signal.First) return;
+            if(!preview && WarnOtherCopy()) return;
+            RunPanel(args,signal);
+        }
+    }
+    static bool WarnOtherCopy() {
+        var other=InstanceSignal.OtherCopy();
+        if(other==null) return false;
+        MessageBox.Show("请先从托盘退出其他版本，再使用本版。\r\n"+other,VersionLabel,
+            MessageBoxButtons.OK,MessageBoxIcon.Information);
+        return true;
+    }
+    static void RunPanel(string[] args,InstanceSignal signal) {
         using(var p=new Panel(args.Contains("--preview"))) {
             p.check=args.Contains("--check");
             if(args.Contains("--preview")) {
@@ -152,49 +176,38 @@ internal sealed class Panel : Form {
                 }
                 return;
             }
+            p.wakeTimer.Interval=350;
+            p.wakeTimer.Tick+=(s,e)=>{ if(signal.Requested()) p.OpenPanel(); };
+            p.wakeTimer.Start();
             Application.Run(p);
         }
     }
     public Panel(bool preview=false) {
         Icon=logo;
-        Text="雪玉纱 · 双光标助手    0.7.3   实验版";
-        Font=new Font("Microsoft YaHei UI",10);
+        Text="雪玉纱 · 双光标助手    "+VersionNumber+"   实验版";
+        Font=new Font("Microsoft YaHei UI",14,GraphicsUnit.Pixel);
         AutoScaleMode=AutoScaleMode.None;
         BackColor=Color.FromArgb(20,24,35); ForeColor=Color.WhiteSmoke;
-        ClientSize=new Size(688,654);
+        ClientSize=new Size(776,748);
         FormBorderStyle=FormBorderStyle.FixedSingle; MaximizeBox=false;
         StartPosition=FormStartPosition.Manual;
         var main=Screen.PrimaryScreen.WorkingArea;
+        AutoScroll=true;
+        if(Height>main.Height) { Height=main.Height; Width+=SystemInformation.VerticalScrollBarWidth; }
         Location=new Point(main.X+(main.Width-Width)/2,main.Y+(main.Height-Height)/2);
-        Add(new Label {Font=new Font(Font.FontFamily,15,FontStyle.Bold),ForeColor=mint},"雪玉纱    /    双光标助手",22,14,352,38);
-        Add(new Label {ForeColor=Color.LightSteelBlue},"橙灯表示有输入      ·      实验版  0.7.3",400,21,270,28);
-        Add(devices,"",22,60,644,137);
-        Add(new Label(),"交互模式",24,221,94,31);
-        Add(modes,"",126,217,538,34);
-        modes.Items.AddRange(new object[]{"试画区    ·    笔控制临时画布","原生 Krita    ·    过滤绘王模拟鼠标","独立笔    ·    普通点击和拖动（无压感）","固定窗口    ·    只操作一个主屏应用","后台选窗    ·    仅操作窗口内容区（旧版）","原生切换    ·    鼠标操作主屏窗口，笔操作绘王屏"});
-        Add(destination,"目标窗口",24,267,94,32);
-        Add(scope,"主屏   /   自动跟随粉色指针",126,267,418,32);
-        scope.ForeColor=mint;
-        Add(targets,"",126,263,418,34);
-        Add(refresh,"重新检测",554,262,110,32);
-        Add(hint,"",24,307,640,55); hint.ForeColor=Color.LightSteelBlue;
-        Add(broader,"",24,367,640,30);
-        Add(warning,"",24,404,640,55); warning.ForeColor=Color.LightSalmon;
-        Add(new Label {ForeColor=mint},"持续运行",24,464,110,30);
-        Add(new Label(),"Ctrl + Alt + F10   恢复输入",148,464,255,30);
-        Add(quitHint,"Ctrl + Alt + F9   退出助手",418,464,246,30);
-        Add(switcher,"开启双光标",24,510,640,45);
-        switcher.Font=new Font(Font,FontStyle.Bold); switcher.BackColor=mint; switcher.ForeColor=BackColor;
-        Add(status,"未开启，系统输入正常。",24,572,640,77);
-        modes.SelectedIndexChanged+=(s,e)=>Reload();
-        refresh.Click+=(s,e)=>Reload();
-        switcher.Click+=(s,e)=>{ if(gate!=null) Stop("手动恢复"); else Start(); };
-        modes.SelectedIndex=(int)Mode.Switched;
+        Setup(preview);
         Shown+=(s,e)=>{
             if(preview) return;
+            journal=new SessionLog(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"dual-log.txt"));
+            Log("launch");
             AttachTray(true);
+            sessionEvents=Win.WTSRegisterSessionNotification(Handle,0);
             reader.Start(Handle); reader.Scan();
-            activity.Interval=180; activity.Tick+=(o,a)=>devices.Invalidate();
+            activity.Interval=180;
+            activity.Tick+=(o,a)=>{
+                devices.Invalidate();
+                if(journal.Failed) indicator.Text="日志仅存内存，停止后可从托盘导出";
+            };
             VisibleChanged+=(o,a)=>activity.Enabled=Visible;
             activity.Enabled=Visible;
         };
@@ -215,7 +228,7 @@ internal sealed class Panel : Form {
         if(Tray!=null) return exitHot;
         exitHot=registerExit && Native.RegisterHotKey(Handle,ExitId,0x4003,0x78);
         if(!exitHot) quitHint.Text="F9 组合键被占用，请从托盘退出";
-        Tray=new TrayHost(exitHot,OpenPanel,()=>Stop("托盘停止"),Quit);
+        Tray=new TrayHost(exitHot,OpenPanel,()=>Stop("托盘停止"),Quit,ExportLog);
         return exitHot;
     }
     void OpenPanel() {
@@ -238,30 +251,48 @@ internal sealed class Panel : Form {
         if(c is ComboBox) {
             ((ComboBox)c).DropDownStyle=ComboBoxStyle.DropDownList;
             ((ComboBox)c).FlatStyle=FlatStyle.Flat; c.BackColor=Color.FromArgb(44,52,73); c.ForeColor=ForeColor;
+            var combo=(ComboBox)c;
+            combo.DrawMode=DrawMode.OwnerDrawFixed;
+            combo.ItemHeight=23;
+            combo.DrawItem+=(sender,e)=>{
+                bool selected=(e.State&DrawItemState.Selected)!=0 && (e.State&DrawItemState.ComboBoxEdit)==0;
+                using(var fill=new SolidBrush(selected?Color.FromArgb(54,83,99):combo.BackColor))
+                    e.Graphics.FillRectangle(fill,e.Bounds);
+                if(e.Index>=0 && e.Index<combo.Items.Count)
+                    TextRenderer.DrawText(e.Graphics,combo.Items[e.Index].ToString(),Font,e.Bounds,
+                        combo.Enabled?ForeColor:Color.LightSteelBlue,TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis);
+            };
         }
-        if(c is Button) { ((Button)c).FlatStyle=FlatStyle.Flat; c.BackColor=Color.FromArgb(40,47,65); }
+        if(c is Button) {
+            ((Button)c).FlatStyle=FlatStyle.Flat; c.BackColor=Color.FromArgb(40,47,65);
+            ((Button)c).FlatAppearance.BorderColor=Color.FromArgb(74,89,113);
+        }
         Controls.Add(c);
     }
     void Reload() {
-        mode=(Mode)modes.SelectedIndex;
+        mode=modes.SelectedIndex==0?Mode.Switched:modes.SelectedIndex==1?Mode.Remember:(Mode)(modes.SelectedIndex-2);
+        LockControls(false);
         targets.Visible=!automatic; scope.Visible=automatic;
         destination.Text=automatic?"操作范围":"目标窗口";
         targets.Items.Clear();
-        screen=MonitorInfo.Enumerate().Find(s=>s.Tablet && !s.Main);
+        devices.Screens=MonitorInfo.Enumerate();
+        screen=devices.Tablet=prefs.Tablet(devices.Screens);
         primary=Screen.PrimaryScreen.Bounds;
-        devices.Primary="主屏"; devices.Secondary=screen==null?"未找到副屏":screen.Name;
-        devices.Switched=switched;
-        scope.Text=switched?"主屏   /   Windows 原生鼠标":"主屏   /   自动跟随粉色指针";
-        devices.Reverse=reverse; devices.Invalidate();
+        scope.Text=remember?"主屏记忆位置    /    点击与滚轮跟随系统指针":switched?"罗技鼠标   →   主屏         数位笔   →   绘王副屏":"主屏   /   自动跟随粉色指针";
+        devices.Invalidate();
         broader.Checked=false;
-        broader.Text=switched?"我已保存作品，同意移动系统指针并在切换时模拟本次鼠标按下":
+        broader.Text=remember?"我已保存作品，同意抬笔后移动鼠标时恢复主屏位置":
+            switched?"我已保存作品，同意移动系统指针并在切换时模拟本次鼠标按下":
             reverse?"我已保存作品，同意本次分离实体鼠标":"兼容绘王驱动生成的无笔标记事件（实验）";
-        warning.Text=switched?"临时拦截部分鼠标事件，可能影响其他鼠标和宏。切换时有误点风险，请避开重要窗口。中键和侧键保留原有功能。":
+        warning.Text=remember?"直接点击可能落在画布上。请先移动鼠标，确认系统箭头回到主屏后再点击。":
+            switched?"临时拦截部分鼠标事件，可能影响其他鼠标和宏。切换时有误点风险，请避开重要窗口。中键和侧键保留原有功能。":
             automatic?"暂时接管普通鼠标移动、左右键和滚轮。主屏上粉色指针指向的应用将接收操作，其他实体鼠标也可能受影响。":
             reverse?"会暂时拦截普通鼠标移动、左右键和垂直滚轮，只向所选主屏窗口发送罗技动作。笔继续使用系统指针。其他实体鼠标也可能受影响。":
             "兼容模式会处理整个绘王屏上的模拟移动及左右键，可能影响宏和远程控制。普通硬件鼠标和滚轮放行。";
         targets.Enabled=mode!=Mode.Practice;
-        if(switched) {
+        if(remember) {
+            hint.Text="先用笔轻压再抬起。仅在确认笔已释放、没有鼠标键按住时，尝试用罗技相对移动恢复位置。此模式不拦截输入。";
+        } else if(switched) {
             hint.Text="抬笔后可在粉色箭头处按下或拖动。窗口和菜单优先使用系统鼠标。落笔期间保护画布，只尝试向主屏转发滚轮。";
         } else if(automatic) {
             hint.Text="点击和滚轮跟随粉色指针。拖动时锁定起始窗口，松开后再切换。部分程序会忽略后台操作，标题栏和系统界面不保证响应。";
@@ -285,7 +316,7 @@ internal sealed class Panel : Form {
             }
         }
         if(targets.Items.Count==1 && !reverse) targets.SelectedIndex=0;
-        status.Text=screen==null?"未找到独立的绘王副屏，保持原生输入。":
+        status.Text=screen==null?"未确认独立的绘王副屏。检查扩展布局，或把右侧数位笔拖到对应的绘王屏。":
             "未启用   ·   "+screen.Name+"   "+screen.Resolution+
             (automatic?"\r\n开启后收进托盘，双击图标打开。关闭窗口只隐藏面板。":
             reverse?"\r\n先选择主屏窗口。开启后收进托盘，按 Ctrl + Alt + F10 恢复。":
@@ -293,21 +324,40 @@ internal sealed class Panel : Form {
     }
     static readonly int CurrentPid=Process.GetCurrentProcess().Id;
     void Start() {
+        if(WarnOtherCopy()) return;
         var selected=targets.SelectedItem as Target;
         if(screen==null) { status.Text="未发现扩展模式的绘王副屏，请检查显示布局。"; return; }
         if(!automatic && mode!=Mode.Practice && selected==null) { status.Text=reverse?"请在固定窗口模式中选择主屏应用。":"请刷新设备并选择绘王副屏上的目标。"; return; }
-        if(!MonitorInfo.Enumerate().Any(s=>s.Tablet && !s.Main && s.Area==screen.Area)) { Reload(); return; }
+        var monitors=MonitorInfo.Enumerate();
+        if(!monitors.Any(s=>s.Tablet && !s.Main && s.Area==screen.Area && s.InterfacePath==screen.InterfacePath) ||
+           !monitors.Any(s=>s.Main && s.Area==primary)) { Reload(); return; }
         if(selected!=null && Screen.FromHandle(selected.Handle).Bounds!=(reverse?primary:screen.Area)) { Reload(); return; }
-        if(reverse && (!broader.Checked || logitech==null || Sample.Now-logitech.Data.Stamp>5000 || logitech.Absolute || logitech.Buttons!=0)) {
+        if(strictPen && (pens.Verified==null || pens.IsDown(pens.Verified) || !reader.Devices.ContainsValue(pens.Verified))) {
+            status.Text="请点“悬停并轻压验笔”，在绘王屏轻压再抬起，确认有同一来源的松开报告。"; return;
+        }
+        if(reverse && (!broader.Checked || logitech==null || Sample.Now-devices.MouseAt>5000 || logitech.Absolute ||
+           !reader.Devices.ContainsValue(logitech) || logitech.Buttons!=0 || WindowInteraction.AnyMouseButton())) {
             status.Text="请先勾选本次分离，移动罗技鼠标并松开按键，再点开启。"; return;
+        }
+        Point initial;
+        if(!Win.GetCursorPos(out initial)) { status.Text="当前桌面不可用，未开启。"; return; }
+        if(switched) {
+            prefs.Mouse=logitech.Key;
+            if(pens.Verified!=null) prefs.Pen=pens.Verified.Key;
+            SaveChoices();
         }
         if(!Native.RegisterHotKey(Handle,HotId,0x4003,0x79)) { status.Text="紧急恢复热键被占用，未开启。"; return; }
         hot=true;
         try {
-            unmatchedAt=invalidAt=raiseAt=missingHookAt=0; fault="";
+            invalidAt=raiseAt=0;
+            layoutPauses=mousePauses=0;
+            gapLimit=new GapLimit();
+            review=switched?new LayoutReview(DisplayState.Capture(primary,screen.Area,reader,logitech)):null;
+            startedAt=Sample.Now;
+            Log("enable-request mode="+mode);
             if(automatic) {
-                route=new ClientRoute(primary,(uint)CurrentPid);
-                var origin=Cursor.Position;
+                if(!remember) route=new ClientRoute(primary,(uint)CurrentPid);
+                var origin=initial;
                 if(!primary.Contains(origin)) origin=Sample.Map(primary,0.5,0.5);
                 seat=new MouseSeat(primary,origin,logitech.Handle);
             } else if(selected!=null) {
@@ -322,35 +372,132 @@ internal sealed class Panel : Form {
                 pad=new Pad(screen.Area); pad.Show();
             }
             marker=new Marker { MouseShape=reverse };
-            gate=new Gate(screen.Area,broader.Checked,SessionEnd) { Reverse=reverse };
-            if(switched) gate.Switch=new NativeSwitch(primary,screen.Area,Cursor.Position,logitech.Handle);
+            gate=new Gate(screen.Area,broader.Checked,SessionEnd,null,remember) { Reverse=reverse && !remember };
+            if(switched) gate.Switch=new NativeSwitch(primary,screen.Area,initial,logitech.Handle) {
+                ReturnPercent=(int)firstSpeed.Value,MarkerPercent=(int)parkedSpeed.Value };
             if(!gate.Start()) { Stop("分离未启动"); return; }
-            devices.EnabledRoute=true;
+            LockControls(true);
+            State("●   运行中",mint);
             modes.Enabled=targets.Enabled=refresh.Enabled=broader.Enabled=false;
             switcher.Text="停止分离，恢复原生输入";
             switcher.BackColor=Color.LightSalmon;
-            if(Tray!=null) Tray.SetRunning(true);
+            if(Tray!=null) Tray.SetRunning(true,remember);
             timer.Start();
             if(reverse) {
                 if(Tray!=null) Hide();
                 marker.Location=seat.Position;
                 if(!switched || gate.Switch.Parked) marker.Show();
             }
+            if(gate!=null) Log("enabled mode="+mode+" layoutKnown="+(review!=null && review.Known)+
+                " strictPen="+strictPen+" sessionEvents="+sessionEvents);
         } catch(Exception e) { Stop("开启失败 "+e.GetType().Name); }
+    }
+    bool LayoutBusy() {
+        return logitech==null || logitech.Buttons!=0 || gate.Switch.Busy(Sample.Now) ||
+            pens.Holding(Sample.Now,strictPen) || WindowInteraction.AnyMouseButton();
+    }
+    void DesktopUnavailable() {
+        int error=System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+        BeginReview("桌面暂不可读 (Win32 "+error+")",true);
+    }
+    void InputMismatch(string issue) {
+        long now=Sample.Now;
+        if(mode!=Mode.Switched || gate.Fault || review==null || !review.Known || logitech==null) {
+            Stop(issue+" · 无法复核"); return;
+        }
+        if(!gate.Switch.CanYieldNative(now) || pens.Holding(now,strictPen)) {
+            Stop(issue+" · 笔画或转交未结束"); return;
+        }
+        if(!gate.Health.CanYield) { Stop(issue+" · 按键状态不确定"); return; }
+        if(!gapLimit.Allow(now)) { Stop(issue+" · 短时间反复失配"); return; }
+        BeginReview(issue,false,true);
+    }
+    void BeginReview(string cause,bool desktop=false,bool mouse=false) {
+        if(gate==null || stopping) return;
+        long now=Sample.Now;
+        if(review==null || !review.Known) { Stop(cause+"，无法核对原布局，请重新检测"); return; }
+        if(!mouse && (LayoutBusy() || gate.Health.PendingButtons)) { Stop(cause+"，按键或笔画未结束，请重新检测"); return; }
+        if(!gate.PauseIdle(now,mouse)) { Stop(cause+"，无法安全暂停，请重新检测"); return; }
+        bool first=!review.Active;
+        review.Begin(now,desktop,mouse,gapLimit.Attempts);
+        if(Tray!=null) Tray.SetReview(true,review.WaitingMouse);
+        if(!first) return;
+        if(mouse) mousePauses++; else layoutPauses++;
+        if(marker!=null) marker.Hide();
+        State("●   复核中 · 原生输入",Color.LightSkyBlue);
+        status.Text=mouse?"信号中断，已恢复原生输入。松开按键，移动罗技鼠标以复核。":
+            desktop?"等待桌面恢复，当前使用 Windows 原生输入。":"正在复核显示布局，临时使用 Windows 原生输入。";
+        Log("pause "+(mouse?"mouse-check":"layout-check")+" cause="+cause);
+    }
+    void WaitForRelease(long now) {
+        review.Begin(now);
+        if(Tray!=null) Tray.SetReview(true,true);
+        status.Text="当前使用原生输入。请松开鼠标、抬笔，移动罗技鼠标以复核。";
+    }
+    void ProbeMouse(Device d) {
+        if(d!=logitech) {
+            if(d.DX!=0 || d.DY!=0 || d.LastFlags!=0) Stop("复核时检测到另一台相对鼠标");
+            return;
+        }
+        long now=Sample.Now;
+        if(d.Buttons!=0 || d.LastFlags!=0 || LayoutBusy()) {
+            if(!review.WaitingMouse) WaitForRelease(now);
+            else review.Begin(now);
+            return;
+        }
+        if(!review.WaitingMouse) return;
+        Point cursor;
+        if(!Win.GetCursorPos(out cursor) || (!primary.Contains(cursor) && !screen.Area.Contains(cursor))) {
+            review.Begin(now); return;
+        }
+        if(review.Movement(logitech,d,now,unchecked(Environment.TickCount-Win.GetMessageTime()),cursor,false)) {
+            if(Tray!=null) Tray.SetReview(true);
+            status.Text="罗技移动和系统指针均已响应，正在核对屏幕和设备。";
+        }
+    }
+    void CheckLayout(long now) {
+        if(review.Expired(now)) { Stop(review.InputReview?"鼠标复核超时，请重新检测":review.WaitingDesktop?"桌面等待超时，请重新检测":"布局复核超时，请重新检测"); return; }
+        if(!review.Due(now)) return;
+        var session=gate;
+        var checkLayout=review;
+        try {
+            Point cursor;
+            if(!Win.GetCursorPos(out cursor)) {
+                if(!checkLayout.RetryUnavailable(now)) Stop("复核时桌面不可用，请重新检测");
+                else if(Tray!=null) Tray.SetReview(true,checkLayout.WaitingMouse);
+                return;
+            }
+            if(checkLayout.InputReview && LayoutBusy()) { WaitForRelease(now); return; }
+            if(LayoutBusy() || !reader.Scan()) { Stop("复核时设备或按键状态不确定"); return; }
+            string current=DisplayState.Capture(primary,screen.Area,reader,logitech);
+            if(session!=gate || checkLayout!=review || stopping || !hot || quitting) return;
+            bool mouse=checkLayout.InputReview;
+            ReviewResult result=checkLayout.Sample(current,Sample.Now);
+            if(result==ReviewResult.Wait) return;
+            if(result==ReviewResult.Stop) {
+                Stop(current==null?"无法确认原屏幕或鼠标，请重新检测":"显示或设备布局已变或超时，请重新检测");
+                return;
+            }
+            if(LayoutBusy() || gate.Fault) { Stop("复核时输入状态改变，请重新检测"); return; }
+            if(!Win.GetCursorPos(out cursor) || !gate.Start()) { Stop("未能安全恢复，请重新检测"); return; }
+            gate.Switch.Sync(cursor,0,Sample.Now,gate.ReturnMouse);
+            if(Tray!=null) Tray.SetReview(false);
+            State("●   运行中",mint);
+            updateAt=0;
+            Log(mouse?"resume mouse-confirmed":"resume layout-unchanged");
+        } catch(Exception) { Stop("显示复核失败，请重新检测"); }
     }
     void Drain() {
         if(gate==null || stopping) return;
         long now=Sample.Now;
-        if(seat!=null) {
-            long lastEvent=switched?gate.Switch.LastPhysical:gate.LastSuppressed;
-            if(lastEvent>seat.LastRaw+80) {
-                if(unmatchedAt==0) unmatchedAt=now;
-                if(now-unmatchedAt>450) { Stop("系统事件未匹配到罗技原始包"); return; }
-            } else unmatchedAt=0;
-            if(missingHookAt!=0 && lastEvent>=missingHookAt) missingHookAt=0;
-            if(missingHookAt!=0 && now-missingHookAt>350) { Stop("原始输入未匹配到系统鼠标事件"); return; }
+        if(gate.Fault) { Stop(gate.FaultReason); return; }
+        if(gate.Suspended) { CheckLayout(now); return; }
+        if(seat!=null && !remember) {
+            if(logitech==null) { Stop("所用鼠标已断开"); return; }
+            if(switched) gate.Switch.ExpireMotion(now);
+            string issue=gate.Health.Check(now,(logitech.Buttons&3)!=0 || (switched && gate.Switch.MouseHeld));
+            if(issue!=null) { InputMismatch(issue); return; }
         }
-        if(gate.Fault) { Stop(fault!=""?fault:"输入队列或钩子异常"); return; }
         if(pad!=null && (pad.IsDisposed || !pad.Visible)) { Stop("画布已关闭"); return; }
         if(route!=null && route.Failed) { Stop("窗口拒绝投递 "+route.Error); return; }
         if(route!=null && !route.Valid) {
@@ -369,16 +516,15 @@ internal sealed class Panel : Form {
         if(gate==null) return;
         if(switched) {
             var state=gate.Switch;
-            if(state.ClickFailure) {
-                Stop("连续三次点击未能交给系统");
+            if(state.CooldownNotice) {
+                state.CooldownNotice=false;
                 if(Tray!=null) Tray.NotifyRecovery();
-                return;
             }
             Point cursor;
-            if(!Win.GetCursorPos(out cursor)) { Stop("桌面不可用"); return; }
+            if(!Win.GetCursorPos(out cursor)) { DesktopUnavailable(); return; }
             if(state.NeedsButtonCheck(now))
                 state.Reconcile(now,WindowInteraction.HeldMouseButtons(),logitech.Buttons);
-            if(Tray!=null && Tray.Badge!=null) Tray.Badge.SetProtection(state.Drawing(now));
+            if(Tray!=null && Tray.Badge!=null) Tray.Badge.SetProtection(state.Drawing(now),state.CoolingDown(now));
             state.Sync(cursor,state.Tracking?WindowInteraction.ForegroundFlags():0,now,gate.ReturnMouse);
             if(state.Conflict) { Stop("检测到指针持续争用"); return; }
             if(state.Parked) {
@@ -401,13 +547,30 @@ internal sealed class Panel : Form {
             if(check && now>=nextSummary) { Summary(false); nextSummary=now+3000; }
             if(!Visible) return;
             const string remain="持续运行";
-            status.Text=switched?"原生切换   ·   "+remain+"   ·   放行按下 "+gate.Switch.Presses+"   ·   保护拦截 "+gate.Switch.Blocked+"\r\n按 Ctrl + Alt + F10 恢复":
+            bool paused=switched && (gate.Switch.Drawing(now) || gate.Switch.CoolingDown(now));
+            State(paused?"●   暂停转交":"●   运行中",paused?Color.Khaki:mint);
+            status.Text=remember?"仅记位置   ·   不拦截点击   ·   已切回 "+gate.Switch.Returns+" 次":
+                switched?"原生切换   ·   "+remain+"   ·   放行按下 "+gate.Switch.Presses+"   ·   保护拦截 "+gate.Switch.Blocked+"\r\n按 Ctrl + Alt + F10 恢复":
                 reverse?"独立鼠标   ·   "+remain+"   ·   原始包 "+seat.Reports+"   ·   投递 "+route.Posted+"\r\n按 Ctrl + Alt + F10 恢复":
                 "分离已开启   ·   "+remain+"   ·   分离事件 "+gate.Matched+"   ·   硬件放行 "+gate.Hardware+
                 "\r\n"+(mode==Mode.Client?"已投递 "+route.Posted+" 条窗口消息，需观察实际响应":mode==Mode.Practice?"临时画布已画 "+pad.Strokes+" 笔，"+pad.Points+" 点":"请用物理鼠标激活 Krita 画布后试笔。");
         }
     }
     long nextSummary;
+    void Log(string line) {
+        if(journal!=null) journal.Add(line);
+    }
+    void ExportLog() {
+        if(gate!=null || journal==null) return;
+        using(var dialog=new SaveFileDialog { FileName="雪玉纱-本次诊断.txt",Filter="文本文件|*.txt" }) {
+            if(dialog.ShowDialog(this)!=DialogResult.OK) return;
+            try {
+                System.IO.File.WriteAllText(dialog.FileName,journal.Snapshot(),System.Text.Encoding.UTF8);
+            } catch(Exception) {
+                MessageBox.Show("无法写入诊断文件。请选择可写目录。",VersionLabel);
+            }
+        }
+    }
     void Summary(bool stopped,string reason="") {
         if(!check || gate==null) return;
         try {
@@ -415,7 +578,7 @@ internal sealed class Panel : Form {
                 "stopped="+stopped+" mode="+mode+" extended="+broader.Checked+" matched="+gate.Matched+" hardware="+gate.Hardware+
                 " strokes="+(pad==null?0:pad.Strokes)+" points="+(pad==null?0:pad.Points)+" posted="+(route==null?0:route.Posted)+
                 " wheel="+(route==null?0:route.Scrolls)+" presses="+(route==null?0:route.Presses)+" outside="+(route==null?0:route.Outside)+" menu="+(route==null?0:route.MenuPosts)+
-                (switched?" nativePress="+gate.Switch.Presses+" protected="+gate.Switch.Blocked+" returns="+gate.Switch.Returns+" transferred="+gate.Switch.Transfers+" repairs="+gate.Switch.Repairs+" recovered="+gate.Switch.Recovered:"")+
+                (switched?" nativePress="+gate.Switch.Presses+" protected="+gate.Switch.Blocked+" returns="+gate.Switch.Returns+" transferred="+gate.Switch.Transfers+" repairs="+gate.Switch.Repairs+" recovered="+gate.Switch.Recovered+" cooldowns="+gate.Switch.Cooldowns:"")+
                 " switches="+(route==null?0:route.Switches)+" rejected="+(route==null?0:route.Rejected)+" reason="+reason);
         } catch(System.IO.IOException) { check=false; } catch(UnauthorizedAccessException) { check=false; }
     }
@@ -423,74 +586,100 @@ internal sealed class Panel : Form {
         if(stopping) return;
         stopping=true;
         timer.Stop();
-        string suffix="";
-        if(gate!=null && gate.Switch!=null) suffix="  ·  原生 "+gate.Switch.Presses+"   转交 "+gate.Switch.Transfers+"   拦截 "+gate.Switch.Blocked+"   解锁 "+gate.Switch.Recovered;
-        if(gate!=null) { lastCount=gate.Matched; gate.Dispose(); Summary(true,reason); gate=null; }
+        if(review!=null) { review.Cancel(); review=null; }
+        bool wasActive=gate!=null || hot;
+        // Stop intercepting before writing diagnostics, including on F10.
+        if(gate!=null) {
+            gate.Dispose();
+            if(gate.ReleaseFailed) reason=gate.FaultReason;
+        }
         if(hot) { Native.UnregisterHotKey(Handle,HotId); hot=false; }
         if(Tray!=null) Tray.SetRunning(false);
+        string suffix="";
+        string counters="";
+        if(gate!=null && gate.Switch!=null) {
+            var state=gate.Switch;
+            suffix="  ·  原生 "+state.Presses+"   转交 "+state.Transfers+"   拦截 "+state.Blocked+"   解锁 "+state.Recovered+"   冷却 "+state.Cooldowns;
+            counters=" missedMoves="+gate.MissedMoves+" refusedDowns="+gate.MissedPresses+
+                " cooldowns="+state.Cooldowns+" repairs="+state.Repairs+" menuYields="+state.MenuYields;
+        }
+        if(gate!=null) {
+            counters+=" isolatedMoves="+gate.Health.IgnoredBursts+" layoutPauses="+layoutPauses+" mousePauses="+mousePauses;
+            lastCount=gate.Matched; Summary(true,reason); gate=null;
+        }
         if(!switched && seat!=null && route!=null) suffix="  ·  投递 "+route.Posted+"   按下 "+route.Presses+"   滚轮 "+route.Scrolls+
             (automatic?"   切换 "+route.Switches+"   拒收 "+route.Rejected:"   未命中 "+route.Outside);
         seat=null;
-        devices.EnabledRoute=false;
+        LockControls(false);
+        State("●   已停止",Color.LightSalmon);
         if(route!=null) { route.Dispose(); route=null; }
         if(marker!=null) { marker.Dispose(); marker=null; }
         if(pad!=null) { suffix="   ·   试画 "+pad.Strokes+" 笔 / "+pad.Points+" 点"; pad.Dispose(); pad=null; }
+        if(wasActive) Log("stop mode="+mode+" elapsedMs="+(Sample.Now-startedAt)+" reason="+reason+counters);
         if(!IsDisposed) {
             switcher.Text="开启双光标"; switcher.BackColor=mint;
             modes.Enabled=refresh.Enabled=broader.Enabled=true;
             if(reverse) broader.Checked=false;
             targets.Enabled=mode!=Mode.Practice;
             status.Text=reason+"   ·   原生输入已恢复\r\n分离事件 "+lastCount+suffix;
+            if(Tray!=null && reason!="手动恢复" && reason!="退出" && reason!="托盘停止" && reason!="紧急停止")
+                Tray.NotifyStop(reason);
         }
         stopping=false;
     }
     protected override void WndProc(ref Message m) {
         if(m.Msg==0x312 && m.WParam.ToInt32()==ExitId && exitHot) { Quit(); return; }
         if(m.Msg==0x312 && m.WParam.ToInt32()==HotId && hot) { Stop("紧急停止"); return; }
-        if(gate!=null && m.Msg==0x7e) Stop("显示布局改变");
+        if(gate!=null && m.Msg==0x2b1 && (m.WParam.ToInt32()==7 || m.WParam.ToInt32()==2 || m.WParam.ToInt32()==4))
+            Stop("会话锁定或断开，请手动重新开启");
+        if(gate!=null && (m.Msg==0x7e || m.Msg==0x2e0)) BeginReview(m.Msg==0x7e?"显示变化通知":"缩放变化通知");
         if(gate!=null && m.Msg==0x218 && m.WParam.ToInt32()==4) Stop("系统进入睡眠");
-        if(gate!=null && m.Msg==0xfe && m.WParam.ToInt32()==2 &&
-           (seat==null || logitech==null || m.LParam==logitech.Handle)) Stop("所用设备移除");
         if(m.Msg==0xfe && reader!=null && !IsDisposed) {
-            if(reader.Scan() && logitech!=null && !reader.Devices.ContainsKey(logitech.Handle)) {
-                logitech=null; devices.MouseName="移动罗技鼠标以识别";
+            Device removed;
+            if(gate!=null && m.WParam.ToInt32()==2 && (seat==null || logitech==null ||
+               m.LParam==logitech.Handle || (reader.Devices.TryGetValue(m.LParam,out removed) && removed.Pen)))
+                Stop("所用设备移除");
+            if(gate!=null && switched) BeginReview("设备变化通知");
+            if(reader.Scan() && ((logitech!=null && !reader.Devices.ContainsValue(logitech)) ||
+               (pens.Verified!=null && !reader.Devices.ContainsValue(pens.Verified)))) {
+                if(gate!=null) Stop("所用设备已断开，请重新识别");
+                ForgetDevices();
             }
         }
         if(m.Msg==255 && reader!=null && primary.Width>0 && !IsDisposed) {
             var d=reader.Input(m.LParam,primary.Size);
             if(d!=null && d.Pen) {
-                devices.PenName=d.Collection==""?d.Id:"绘图笔   /   "+d.Collection; devices.PenAt=d.Data.Stamp;
-                if(gate!=null && gate.Switch!=null) {
-                    bool tip=d.Data.State.StartsWith("接触",StringComparison.Ordinal);
-                    bool hover=d.Data.State.StartsWith("悬停",StringComparison.Ordinal);
-                    if(tip || d.Data.Force.HasValue || hover)
-                        gate.Switch.Contact(tip || (!hover && d.Data.Force>0),d.Data.Stamp);
-                }
-                if(d.Data.Force.HasValue) { pressure=d.Data.Force; forceAt=d.Data.Stamp; }
+                PenReport(d);
             } else if(d!=null && !d.Absolute) {
-                if(d.Logitech && (seat==null || d==logitech)) {
-                    if(logitech!=d) devices.MouseName="罗技   /   "+d.Id;
-                    logitech=d; devices.MouseAt=d.Data.Stamp;
-                }
-                if(seat!=null && gate!=null && !gate.Fault) {
+                MouseReport(d);
+                if(gate!=null && gate.Suspended && review!=null && review.InputReview) ProbeMouse(d);
+                if(seat!=null && gate!=null && !gate.Fault && !gate.Suspended) {
                     if(d!=logitech) {
                         if(d.DX!=0 || d.DY!=0 || (d.LastFlags&0x40f)!=0) {
-                            fault="检测到另一台相对鼠标 "+d.Id; gate.Fault=true;
+                            gate.Fail("检测到另一台相对鼠标");
                         }
-                    } else if(switched) {
-                        var state=gate.Switch;
-                        seat.LastRaw=d.Data.Stamp; seat.Reports++;
-                        if((d.DX!=0 || d.DY!=0 || (d.LastFlags&0x40f)!=0) &&
-                           d.Data.Stamp-state.LastPhysical>100 && missingHookAt==0) missingHookAt=d.Data.Stamp;
-                        if((d.LastFlags&5)!=0)
-                            state.TryPress(d,Sample.Now,marker.Visible?(Point?)marker.Location:null,
-                                (at,b)=>gate.TransferPress(at,b,(uint)CurrentPid),gate.ReleaseTransfer);
-                        state.Raw(d,Sample.Now,gate.ReturnMouse,route.Dispatch);
-                    } else if(gate.LastSuppressed>0 && Sample.Now-gate.LastSuppressed<100) {
-                        missingHookAt=0;
-                        seat.Accept(d,route.Dispatch);
-                    } else if(d.DX!=0 || d.DY!=0 || (d.LastFlags&0x40f)!=0) {
-                        if(missingHookAt==0) missingHookAt=Sample.Now;
+                    } else if(remember) {
+                        Point cursor;
+                        if(!Win.GetCursorPos(out cursor)) DesktopUnavailable();
+                        else gate.Switch.RememberMove(d,cursor,Sample.Now,WindowInteraction.AnyMouseButton()?1:0,
+                            pens.Verified!=null && !pens.Holding(Sample.Now,true),gate.RestoreRemembered);
+                    } else {
+                        var session=gate;
+                        session.Health.Raw(d,switched && session.Switch.MouseHeld);
+                        string issue=session.Health.Check(Sample.Now,(d.Buttons&3)!=0 || (switched && session.Switch.MouseHeld));
+                        if(issue!=null) InputMismatch(issue);
+                        else if(switched) {
+                            var state=session.Switch;
+                            seat.Reports++;
+                            // Never let an older raw down approve a newer pending click.
+                            if((d.LastFlags&5)!=0 && !session.Health.PendingButtons)
+                                state.TryPress(d,Sample.Now,marker.Visible?(Point?)marker.Location:null,
+                                    (at,b)=>session.TransferPress(at,b,(uint)CurrentPid),session.ReleaseTransfer);
+                            if(gate==session && !session.Fault && !session.Suspended)
+                                state.Raw(d,Sample.Now,session.ReturnMouse,route.Dispatch);
+                        } else if(gate.LastSuppressed>0 && Sample.Now-gate.LastSuppressed<100) {
+                            seat.Accept(d,route.Dispatch);
+                        }
                     }
                 }
             }
@@ -501,6 +690,10 @@ internal sealed class Panel : Form {
         if(disposing && !IsDisposed) {
             quitting=true;
             if(gate!=null || hot) Stop("退出");
+            Log("exit");
+            if(journal!=null) journal.FlushOnExit();
+            wakeTimer.Dispose();
+            if(sessionEvents && IsHandleCreated) Win.WTSUnRegisterSessionNotification(Handle);
             ReleaseExitKey();
             if(Tray!=null) { Tray.Dispose(); Tray=null; }
             timer.Dispose(); activity.Dispose(); reader.Dispose(); logo.Dispose();

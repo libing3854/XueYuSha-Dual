@@ -21,6 +21,9 @@ internal static class WindowInteraction {
     // These are single, caller-owned structs, valid only during the call.
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread,ref GuiInfo info);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int button);
+    internal static bool AnyMouseButton() {
+        return HeldMouseButtons()!=0 || GetAsyncKeyState(4)<0 || GetAsyncKeyState(5)<0 || GetAsyncKeyState(6)<0;
+    }
     internal static int HeldMouseButtons() {
         // VK_LBUTTON and VK_RBUTTON only. Ignore the low (press history) bit.
         return (GetAsyncKeyState(1)<0?1:0) | (GetAsyncKeyState(2)<0?2:0);
