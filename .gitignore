@@ -1,6 +1,8 @@
 build/
 dist/
 settings.ini
+dual-settings.ini
+dual-log.txt
 verify.txt
 dual-check.txt
 dual.png
