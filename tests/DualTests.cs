@@ -24,6 +24,83 @@ internal sealed class TestTarget : Form {
         base.WndProc(ref m);
     }
 }
+// Compiled into the test executable only. No input registration. The fixture
+// uses a passive gate with no hook and read-only display/device enumeration.
+internal sealed partial class Panel {
+    internal void VerifyPanel(Action<bool,string> checkResult) {
+        checkResult(mode==Mode.Switched && !targets.Visible && modes.Items.Count==2 && !broader.Checked,"safe default and no window picker");
+        broader.Checked=true;
+        modes.SelectedIndex=1;
+        checkResult(remember && !broader.Checked && !strict.Enabled && !targets.Visible,"passive selection resets consent");
+        advanced.Checked=true;
+        checkResult(modes.Items.Count==7,"legacy routes in advanced options");
+        advanced.Checked=false;
+        modes.SelectedIndex=1;
+        var fake=new Device {Id="046D:1234"};
+        fake.Mouse(0,0,0,1024,120,primary.Size); MouseReport(fake);
+        checkResult(logitech==null,"wheel cannot select receiver");
+        fake.Mouse(1,0,0,0,0,primary.Size); MouseReport(fake);
+        checkResult(logitech==fake,"relative packet confirms receiver");
+        ForgetDevices();
+        if(screen==null || !reader.Scan()) { Console.WriteLine("SKIP desktop hold integration: no extended tablet or raw devices"); return; }
+        foreach(var d in reader.Devices.Values) if(!d.Pen && d.Logitech) { logitech=d; break; }
+        if(logitech==null || WindowInteraction.AnyMouseButton()) { Console.WriteLine("SKIP desktop hold integration: receiver or buttons"); return; }
+        var baseline=DisplayState.Capture(primary,screen.Area,reader,logitech);
+        checkResult(baseline!=null,"desktop hold real layout baseline");
+        review=new LayoutReview(baseline);
+        gate=new Gate(screen.Area,false,SessionEnd,null,true) {
+            Switch=new NativeSwitch(primary,screen.Area,primary.Location,logitech.Handle)
+        };
+        hot=true;
+        DesktopUnavailable();
+        checkResult(gate!=null && gate.Suspended && review.WaitingDesktop,"cursor read failure pauses instead of stopping");
+        System.Threading.Thread.Sleep(195);
+        CheckLayout(Sample.Now);
+        checkResult(gate!=null && gate.Suspended && review.Active,"one real scan insufficient");
+        System.Threading.Thread.Sleep(175);
+        CheckLayout(Sample.Now);
+        checkResult(gate!=null && !gate.Suspended && !review.Active && gate.Switch.Transfers==0,"passive resume after two stable reads");
+        DesktopUnavailable();
+        var lockMessage=Message.Create(Handle,0x2b1,new IntPtr(7),IntPtr.Zero);
+        WndProc(ref lockMessage);
+        checkResult(gate==null && review==null && !hot,"lock cancels pending desktop recovery");
+        // Simulate an application launch gap. Gate is passive even though the
+        // panel exercises the Switched branch. No hook or click is installed.
+        modes.SelectedIndex=0;
+        review=new LayoutReview(baseline);
+        gate=new Gate(screen.Area,false,SessionEnd,null,true) {
+            Switch=new NativeSwitch(primary,screen.Area,primary.Location,logitech.Handle)
+        };
+        hot=true;
+        var same=gate;
+        var t=Sample.Now;
+        gate.Health.Record(false,512,t-510);
+        gate.Health.Record(false,512,t-330);
+        InputMismatch(gate.Health.Check(t,false));
+        checkResult(gate==same && gate.Suspended && review.WaitingMouse && mousePauses==1,"system gap pauses same session");
+        System.Threading.Thread.Sleep(140);
+        logitech.Mouse(1,0,0,0,0,primary.Size);
+        checkResult(!review.Movement(logitech,logitech,Sample.Now,0,new Point(4,4),false),"one raw report cannot resume");
+        System.Threading.Thread.Sleep(22);
+        logitech.Mouse(1,0,0,0,0,primary.Size);
+        checkResult(review.Movement(logitech,logitech,Sample.Now,0,new Point(5,6),false) && gate.Suspended,"fresh movement allows review only");
+        System.Threading.Thread.Sleep(70);
+        CheckLayout(Sample.Now);
+        checkResult(gate==same && gate.Suspended,"layout check after mouse gap requires two samples");
+        System.Threading.Thread.Sleep(180);
+        CheckLayout(Sample.Now);
+        checkResult(gate==same && !same.Suspended && same.Switch.Transfers==0 && same.Switch.Returns==0 &&
+            same.Health.Check(Sample.Now,false)==null,"no stale input replay on passive resume");
+        t=Sample.Now;
+        gate.Health.Record(true,512,t-359);
+        gate.Health.Record(true,512,t-230);
+        InputMismatch(gate.Health.Check(t,false));
+        checkResult(gate==same && gate.Suspended && review.WaitingMouse && mousePauses==2,"359 ms raw-only movement waits safely");
+        var cancel=Message.Create(Handle,0x312,new IntPtr(HotId),IntPtr.Zero);
+        WndProc(ref cancel);
+        checkResult(gate==null && !hot && review==null,"F10 ends repeated review");
+    }
+}
 internal static class DualTests {
     static int n;
     static void Check(bool ok,string text) {
@@ -129,17 +206,95 @@ internal static class DualTests {
             s.Contact(true,2000+i*100);
             s.Filter(At(513),0,0,2010+i*100); s.Filter(At(514),0,0,2020+i*100);
         }
-        Check(!s.ClickFailure,"confirmed drawing does not count towards failure limit");
+        Check(s.Cooldowns==0,"confirmed drawing does not count towards failure limit");
         s.Contact(false,2600);
         Action<int> miss=t=>{s.Filter(At(513),0,0,t);s.Filter(At(514),0,0,t+20);};
         miss(2800); miss(3000); miss(8000);
-        Check(!s.ClickFailure,"isolated failures expire");
+        Check(s.Cooldowns==0,"isolated failures expire");
         miss(8300);
         s.Filter(At(513,111),0,0,8420); s.Filter(At(514,111),0,0,8430);
         miss(8600); miss(8800);
-        Check(!s.ClickFailure,"native click resets failed handoff count");
+        Check(s.Cooldowns==0,"native click resets failed handoff count");
         miss(9000);
-        Check(s.ClickFailure && s.Transfers==0,"three consecutive failed clicks request automatic release");
+        Check(s.Cooldowns==1 && s.Transfers==0,"three consecutive failures pause transfer instead of stopping");
+        for(int t=9100;t<11000;t+=150) miss(t);
+        Check(s.Cooldowns==1,"clicks inside cooldown cannot extend or restart it");
+        Check(s.CoolingDown(11019) && !s.CoolingDown(11020),"pause ends at exactly two seconds");
+        Check(s.Filter(At(513),0,0,11015) && !s.Pending(1,11021) &&
+            s.Filter(At(514),0,0,11030),"a held click from cooldown must not replay after expiry");
+        Check(s.Filter(At(513),0,0,11040) && s.Pending(1,11041),"fresh down can transfer after original deadline");
+        s.Filter(At(514),0,0,11050);
+        s.Filter(At(513,111),0,0,11100); s.Filter(At(514,111),0,0,11120);
+        miss(11500); miss(11700); miss(11900);
+        Check(s.Cooldowns==2,"failed count resets and cooldown can repeat");
+        int chances=0;
+        for(int i=1;i<=240;i++) {
+            long t=11900L+i*250;
+            s.Filter(At(513),0,0,t);
+            if(s.Pending(1,t+1)) chances++;
+            s.Filter(At(514),0,0,t+20);
+        }
+        Check(chances>0 && s.Cooldowns>2,"one minute of repeated parked clicks still gets transfer opportunities");
+        Check(!s.Filter(At(513,110),0,0,72000) && !s.Filter(At(514,110),0,0,72010),
+            "native main clicks survive repeated cooldown");
+    }
+    static void MenuContention() {
+        var s=new NativeSwitch(new Rectangle(0,0,2560,1440),new Rectangle(2560,0,1920,1200),
+            new Point(200,120),new IntPtr(12));
+        int warps=0;
+        s.Filter(At(516,200),0,0,1000); s.Filter(At(517,200),0,0,1020);
+        for(int i=0;i<10;i++) s.Sync(At(512).At,4,1030+i*15,p=>{warps++;return true;});
+        Check(!s.Conflict && s.Parked && warps==4,"menu contention yields without stopping session");
+        Check(!s.Filter(At(513,250),0,0,1200) && !s.Filter(At(514,250),0,0,1210),
+            "next primary click stays native after contention");
+    }
+    static void TransferSafety() {
+        var main=new Rectangle(0,0,2560,1440);
+        var tablet=new Rectangle(2560,0,1920,1200);
+        Point edge=new Point(2559,400),across=new Point(2560,400),nearby=new Point(2558,400);
+        var mouse=new Device {Handle=new IntPtr(15)};
+        var s=new NativeSwitch(main,tablet,edge,mouse.Handle);
+        int downs=0,ups=0;
+        bool accept=false;
+        IntPtr target=new IntPtr(33);
+        Func<int,bool,bool> send=(button,down)=>{
+            if(down) downs++; else ups++;
+            return accept;
+        };
+        // Only a recording delegate can run here. No real hook, warp or click.
+        using(var gate=new Gate(tablet,false,Panel.SessionEnd,send) {Switch=s}) {
+            Check(s.MovementMatches(edge,nearby) && s.MovementMatches(edge,new Point(2557,402)) &&
+                !s.MovementMatches(edge,across) && !s.MovementMatches(edge,new Point(2556,400)),
+                "movement tolerance cannot cross a display boundary");
+            s.Filter(At(513),0,0,1000);
+            Check(!gate.CompletePress(edge,across,target,target,1,1001),"block one pixel across display");
+            Check(!gate.CompletePress(edge,nearby,target,target,1,1001),"press requires exact pixel on same display");
+            Check(!gate.CompletePress(edge,edge,target,new IntPtr(34),1,1001),"block changed window");
+            Check(!gate.CompletePress(edge,edge,IntPtr.Zero,IntPtr.Zero,1,1001),"block missing window");
+            Check(!gate.CompletePress(edge,edge,target,target,1,1061) && downs==0,"recheck deadline before sending");
+            Check(!gate.CompletePress(edge,edge,target,target,1,1002) && !gate.Fault &&
+                gate.MissedPresses==1 && downs==1,"refused down drops just this operation");
+            s.Filter(At(514),0,0,1010);
+            accept=true;
+            mouse.Mouse(0,0,0,1,0,main.Size);
+            s.Filter(At(513),0,0,1100);
+            s.TryPress(mouse,1101,edge,(at,b)=>gate.CompletePress(at,at,target,target,b,1101),gate.ReleaseTransfer);
+            Check(downs==2 && s.TransferredButton==1,"exact verified handoff");
+            accept=false;
+            s.Finish(gate.ReleaseTransfer);
+            s.Finish(gate.ReleaseTransfer);
+            Check(ups==1 && gate.Fault && gate.ReleaseFailed && gate.FaultReason.Contains("松开"),
+                "failed release at stop is visible and not retried");
+            Check(!gate.Switched(At(513),0,0,1200) && !gate.Switched(At(514),0,0,1210),
+                "release failure immediately opens native input");
+        }
+        s=new NativeSwitch(main,tablet,edge,mouse.Handle);
+        using(var gate=new Gate(tablet,false,Panel.SessionEnd,send) {Switch=s}) {
+            s.Filter(At(513),0,0,2000);
+            s.TryPress(mouse,2001,edge,(at,b)=>{s.Filter(At(514),0,0,2002);return true;},gate.ReleaseTransfer);
+            Check(gate.ReleaseFailed && ups==2 && s.TransferredButton==0,
+                "reentrant physical release failure also fails open");
+        }
     }
     static void WindowOwnership() {
         Check(Marshal.SizeOf(typeof(WindowInteraction.GuiInfo))==72 &&
@@ -226,8 +381,393 @@ internal static class DualTests {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)]
     static extern uint PrivateExtractIcons(string file,int index,int width,int height,out IntPtr handle,out uint id,uint count,uint flags);
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr handle);
+    static void Stability() {
+        var stale=new InputHealth();
+        stale.Record(true,512,1000);
+        stale.Record(false,512,1200);
+        Check(stale.Check(1660,false)==null && stale.Check(601200,false)==null,"0.7.4 stale timestamp regression");
+        foreach(bool raw in new[]{false,true}) {
+            var h=new InputHealth();
+            h.Record(raw,512,1200);
+            for(int i=1200;i<=601200;i+=10)
+                if(h.Check(i,false)!=null) throw new Exception("idle timer accumulated a missed movement");
+            Check(h.IgnoredBursts==1,"one unmatched move counted once in ten minutes");
+            h.Record(raw,512,602000);
+            h.Record(raw,512,602150);
+            int limit=raw?350:450;
+            Check(h.Check(602000+limit-1,false)==null && h.Check(602000+limit,false)!=null,
+                "continued one-way movement is not ignored");
+            h=new InputHealth();
+            h.Record(raw,513,1000);
+            h.Record(!raw,512,1005);
+            Check(h.Check(1000+limit,false)!=null,"movement does not conceal missing down");
+            h=new InputHealth();
+            h.Record(raw,514,1000);
+            h.Record(!raw,514,1010);
+            h.Record(raw,522,1011);
+            Check(h.Check(2000,false)!=null,"wheel is separate from button stream");
+            h=new InputHealth();
+            h.Record(raw,512,1000,true);
+            Check(h.Check(1500,true)!=null,"unpaired movement while dragging fails open");
+            h.Record(!raw,512,1501,true);
+            Check(h.Check(1501,true)!=null,"late movement cannot mask a drag fault");
+            h=new InputHealth();
+            h.Record(raw,513,1000);
+            h.Record(raw,514,1001);
+            h.Record(raw,513,1002);
+            h.Record(!raw,513,1003);
+            Check(h.PendingButtons,"first raw press cannot authorize a newer press");
+            h.Record(!raw,514,1004);
+            h.Record(!raw,513,1005);
+            Check(!h.PendingButtons && h.Check(2000,false)==null,"ordered presses drain");
+            for(int i=0;i<33;i++) h.Record(raw,513,2000+i);
+            Check(h.Check(2033,false)!=null,"bounded button queue fails open");
+        }
+        var pair=new InputHealth();
+        for(int i=0;i<5000;i++) {
+            pair.Record(false,512,1000+i);
+            if(i%10==0) pair.Record(true,512,1000+i);
+            if(pair.Check(1000+i,false)!=null) throw new Exception("coalesced input");
+        }
+        Check(pair.Check(8000,false)==null,"coalesced input and idle");
+        pair.Record(false,513,9000);
+        pair.Record(false,514,9001);
+        pair.Record(true,514,9002);
+        Check(pair.Check(9500,false)!=null,"reversed button sequence not accepted");
+        var layout=new LayoutReview("A");
+        layout.Begin(1000);
+        layout.Begin(1050);
+        Check(!layout.Due(1100) && layout.Due(1300),"coalesce layout signals");
+        Check(layout.Sample("A",1300)==ReviewResult.Wait,"need two samples");
+        Check(layout.Sample("A",1500)==ReviewResult.Resume,"unchanged layout resumes");
+        layout.Begin(2000);
+        layout.Sample("A",2200);
+        layout.Cancel();
+        Check(!layout.Active && !layout.Due(2400) && layout.Sample("A",2400)!=ReviewResult.Resume,
+            "F10 invalidates pending checks");
+        layout.Begin(3000);
+        Check(layout.Sample("B",3250)==ReviewResult.Stop,"real change stops");
+        layout.Begin(4000);
+        Check(layout.Sample(null,4300)==ReviewResult.Stop,"unknown layout stops");
+        layout.Begin(5000);
+        layout.Begin(6900);
+        Check(layout.Expired(7100),"repeated notifications do not extend the timeout");
+    }
+    static void LayoutAndPause() {
+        var path=typeof(DisplayState.Path);
+        var mode=typeof(DisplayState.DisplayMode);
+        Check(Marshal.SizeOf(path)==72 && Marshal.OffsetOf(path,"SourceMode").ToInt32()==12 &&
+            Marshal.OffsetOf(path,"TargetAdapter").ToInt32()==20 && Marshal.OffsetOf(path,"Rotation").ToInt32()==40 &&
+            Marshal.OffsetOf(path,"Scaling").ToInt32()==44 &&
+            Marshal.OffsetOf(path,"Available").ToInt32()==60 && Marshal.OffsetOf(path,"Flags").ToInt32()==68,"x64 DISPLAYCONFIG_PATH_INFO");
+        Check(Marshal.SizeOf(mode)==64 && Marshal.OffsetOf(mode,"Adapter").ToInt32()==8 &&
+            Marshal.OffsetOf(mode,"Width").ToInt32()==16 && Marshal.OffsetOf(mode,"X").ToInt32()==28 &&
+            Marshal.OffsetOf(mode,"Y").ToInt32()==32,"x64 DISPLAYCONFIG_MODE_INFO");
+        var a=new DisplayState.Path {SourceAdapter=7,TargetAdapter=7,TargetId=12,Available=1,Flags=1,Rotation=1};
+        var b=a; b.SourceMode=1; b.SourceId=1; b.TargetId=13;
+        var m=new DisplayState.DisplayMode {Kind=1,Width=1920,Height=1080,Adapter=7};
+        var modes=new[]{m,m}; modes[1].Id=1; modes[1].X=-1920;
+        var paths=new[]{a,b};
+        Func<string> read=()=>DisplayState.Describe(paths,2,modes,2);
+        var original=read();
+        Check(original!=null && DisplayState.Describe(new[]{b,a},2,modes,2)==original,"enumeration order ignored");
+        Check(DisplayState.Describe(paths,3,modes,2)==null && DisplayState.Describe(paths,2,modes,3)==null &&
+            DisplayState.Describe(paths,2,modes,1)==null,"path and mode bounds");
+        paths[1].Rotation=3;
+        Check(read()!=null && read()!=original,"180 degree rotation detected");
+        paths[1]=b; paths[1].TargetId++;
+        Check(read()!=original,"replacement output detected");
+        paths[1]=b; modes[1].X=1920;
+        Check(read()!=original,"negative origin changed");
+        modes[1].Kind=2;
+        Check(read()==null,"target union is not a source");
+        paths[1].SourceMode=uint.MaxValue;
+        Check(read()==null,"missing mode index");
+
+        var main=new Rectangle(0,0,2560,1440);
+        var tablet=new Rectangle(2560,0,1920,1200);
+        var mouse=new Device {Handle=new IntPtr(9)};
+        var point=new Point(300,450);
+        var s=new NativeSwitch(main,tablet,point,mouse.Handle);
+        int sends=0;
+        using(var g=new Gate(tablet,false,Panel.SessionEnd,(k,d)=>{sends++;return true;}){Switch=s}) {
+            g.Switched(At(512),0,0,100);
+            g.Switched(At(522),0,0,102);
+            Check(g.PauseIdle(110) && g.Suspended,"idle pause");
+            foreach(int msg in new[]{512,513,514,522}) Check(!g.Switched(At(msg),0,0,115),"pause passes "+msg);
+            mouse.Mouse(5,6,0,1024,120,main.Size);
+            s.Raw(mouse,120,p=>{sends++;return true;},e=>sends++);
+            Check(s.Anchor==point && sends==0 && g.Health.Check(900,false)==null,"pause forgets stale requests");
+            Check(!g.CompletePress(point,point,new IntPtr(2),new IntPtr(2),1,130) && sends==0,"no transfer in review");
+            g.Dispose();
+            Check(!g.PauseIdle(140) && !g.Switched(At(513),0,0,150),"disposed gate stays inert");
+        }
+        s=new NativeSwitch(main,tablet,point,mouse.Handle);
+        using(var g=new Gate(tablet,false,Panel.SessionEnd){Switch=s}) {
+            s.Contact(true,100);
+            Check(!g.PauseIdle(101),"pen contact blocks review");
+            s.Contact(false,102);
+            g.Switched(At(513,300,450),0,0,106);
+            g.Health.Record(true,513,107);
+            Check(!g.PauseIdle(110),"held drag blocks review");
+            g.Switched(At(514,300,450),0,0,111);
+            Check(!g.PauseIdle(112),"unconfirmed up blocks review");
+            g.Health.Record(true,514,113);
+            Check(g.PauseIdle(114),"released button allows review");
+        }
+    }
+    static void SessionChecks() {
+        string name=@"Local\XysTest-"+Guid.NewGuid().ToString("N");
+        using(var first=new InstanceSignal(name)) {
+            Check(first.First && !first.Requested(),"first instance idle");
+            using(var other=new InstanceSignal(name))
+                Check(!other.First && first.Requested() && !first.Requested(),"duplicate requests one wake");
+        }
+        using(var next=new InstanceSignal(name)) Check(next.First,"instance released on exit");
+        var log=new SessionLog(System.IO.Path.Combine(Application.ExecutablePath,"invalid.txt"));
+        log.Add("launch"); log.FlushOnExit();
+        Check(log.Failed && log.Snapshot().Contains(Panel.VersionLabel+" run="),"read-only session diagnostics");
+        for(int i=0;i<130;i++) log.Add("summary="+i);
+        log.FlushOnExit();
+        var lines=log.Snapshot().Split(new[]{Environment.NewLine},StringSplitOptions.None);
+        Check(lines.Length==128 && lines[0].EndsWith("summary=2") && lines[127].EndsWith("summary=129"),"bounded memory log");
+    }
+    static void DesktopRecovery() {
+        var review=new LayoutReview("A");
+        review.Begin(1000,true);
+        Check(review.WaitingDesktop && review.RetryUnavailable(1180) && !review.Due(1300),"desktop temporarily unavailable");
+        Check(review.Sample("A",1500)==ReviewResult.Wait,"first good desktop sample");
+        Check(review.RetryUnavailable(1700) && review.Sample("A",2000)==ReviewResult.Wait,"interrupted sample resets");
+        Check(review.Sample("A",2200)==ReviewResult.Resume && !review.Active,"desktop recovery");
+        review.Begin(3000,true);
+        review.Begin(32000);
+        Check(!review.RetryUnavailable(33000) && review.Sample("A",33100)==ReviewResult.Stop,"bounded hold across repeated notices");
+        review.Begin(34000,true);
+        review.Cancel();
+        Check(!review.RetryUnavailable(34200) && review.Sample("A",34300)==ReviewResult.Stop,"F10 prevents wait restart");
+        review.Begin(35000,true);
+        Check(review.Sample("B",35500)==ReviewResult.Stop,"desktop changed during wait");
+        review.Begin(36000);
+        Check(!review.RetryUnavailable(36200),"ordinary review never extends deadline");
+        var unknown=new LayoutReview(null);
+        unknown.Begin(37000,true);
+        Check(unknown.Sample(null,37300)==ReviewResult.Stop,"unknown baseline never resumes");
+    }
+    static void RememberRules() {
+        Rectangle main=new Rectangle(0,0,2560,1440),tablet=new Rectangle(-1920,0,1920,1200);
+        var mouse=new Device {Handle=new IntPtr(23),Id="046D:1234"};
+        var s=new NativeSwitch(main,tablet,new Point(10,60),mouse.Handle);
+        var off=new Point(-100,200);
+        int calls=0;
+        Func<Point,bool> move=p=>{ calls++; return true; };
+        mouse.Mouse(2,4,0,0,0,main.Size);
+        Check(!s.RememberMove(mouse,new Point(25,70),1000,0,true,move) && s.Anchor==new Point(25,70),"native movement counted once");
+        Check(!s.RememberMove(mouse,off,1010,0,false,move),"no positive pen release");
+        Check(!s.RememberMove(mouse,off,1020,1,true,move),"held buttons block return");
+        s.Contact(true,1030,true);
+        Check(!s.RememberMove(mouse,off,9000,0,true,move) && s.Drawing(9000),"strict contact keeps blocking until release");
+        s.Contact(false,9010,true);
+        mouse.Mouse(2,4,0,1024,120,main.Size);
+        Check(!s.RememberMove(mouse,off,9020,0,true,move),"wheel does not switch");
+        mouse.Mouse(2,4,0,1,0,main.Size);
+        Check(!s.RememberMove(mouse,off,9030,0,true,move),"button does not switch");
+        mouse.Mouse(2,4,0,2,0,main.Size);
+        Check(!s.RememberMove(mouse,off,9040,0,true,move),"release does not switch");
+        mouse.Mouse(2,4,0,0,0,main.Size);
+        Check(!s.RememberMove(mouse,new Point(3000,200),9050,0,true,move) && calls==0,"unbound screen ignored");
+        s.ReturnPercent=50;
+        Check(!s.RememberMove(mouse,off,9060,0,true,p=>false) && s.Anchor==new Point(25,70),"position failure retains anchor");
+        Check(s.RememberMove(mouse,off,9070,0,true,move) && calls==1 && s.Anchor==new Point(26,72),"negative origin and scaled first delta");
+        mouse.Handle=new IntPtr(24);
+        Check(!s.RememberMove(mouse,off,9080,0,true,move) && calls==1,"different mouse rejected");
+        using(var g=new Gate(tablet,false,Panel.SessionEnd,(k,down)=>{calls++;return true;},true){Switch=s}) {
+            Check(g.Start() && g.PauseIdle(9090) && g.Start(),"passive lifecycle without hook");
+            Check(!g.Switched(At(513,-50,48),0,0,9100) && !g.Filter(At(513,-50,48),1,0xff515700,9100),
+                "passive mode refuses all withholding");
+            g.ReleaseTransfer(1);
+            Check(!g.TransferPress(s.Anchor,1,0) && calls==1,"passive path cannot send clicks");
+        }
+        s=new NativeSwitch(main,tablet,off,mouse.Handle);
+        var start=s.Anchor;
+        s.MarkerPercent=25; s.Contact(true,100,true);
+        mouse.Mouse(1,-1,0,0,0,main.Size);
+        for(int i=0;i<4;i++) s.Raw(mouse,110+i,move,e=>calls++);
+        Check(s.Anchor==new Point(start.X+1,start.Y-1) && calls==1,"fractional marker deltas retained without warping");
+        foreach(int step in new[]{8,4,2,1}) {
+            var h=new InputHealth();
+            for(int t=1000;t<11000;t+=step) {
+                h.Record(false,512,t);
+                h.Record(true,512,t);
+                if(t%80==0 && h.Check(t,false)!=null) throw new Exception("rate check");
+            }
+            Check(h.Check(15000,false)==null && h.IgnoredBursts==0,"paired stream and delayed checks "+1000/step+" Hz");
+        }
+    }
+    static void BindingsAndPens() {
+        var book=new PenSources();
+        var a=new Device {Pen=true}; var b=new Device {Pen=true};
+        a.Data.Update(.3,.4,.8,null,null,"接触");
+        Check(book.Update(a,true) && book.Verified==a,"active contact verified");
+        b.Data.Update(.4,.5,0,null,null,"悬停");
+        Check(book.Update(b,false) && book.Holding(Sample.Now,true) && book.Holding(Sample.Now,false),"unrelated hover cannot clear contact");
+        Check(!book.Update(a,false) && book.Holding(Sample.Now+5000,true),"stale HID report ignored");
+        b.Data.Update(.4,.5,.4,null,null,"接触"); book.Update(b,false);
+        a.Data.Update(.3,.4,0,null,null,"悬停"); book.Update(a,false);
+        Check(!book.Holding(Sample.Now,true) && book.Holding(b.Data.Stamp,false),"verified mode isolates source");
+        book.Clear();
+        Check(book.Verified==null && !book.Holding(Sample.Now,false),"device reset clears pressure");
+        var main=new MonitorInfo {Id="main",Name="primary",Main=true,InterfacePath="demo-m"};
+        var pen=new MonitorInfo {Id="HAT1",Name="tablet",InterfacePath="demo-t"};
+        var twin=new MonitorInfo {Id="HAT1",Name="tablet",InterfacePath="demo-t2"};
+        var screens=new System.Collections.Generic.List<MonitorInfo>{main,pen,twin};
+        Check(Bindings.CanBind(true,pen,false) && Bindings.CanBind(false,main,false) &&
+            !Bindings.CanBind(false,pen,false) && !Bindings.CanBind(true,pen,true),"bind only while stopped and on compatible screen");
+        var all=new Rectangle(-1920,0,4480,1440);
+        var box=new Rectangle(0,0,340,129);
+        var left=Devices.Fit(new Rectangle(-1920,0,1920,1200),all,box);
+        var right=Devices.Fit(new Rectangle(0,0,2560,1440),all,box);
+        Check(left.Right<right.Left && left.Width<right.Width && box.Contains(left) && box.Contains(right),"screen diagram keeps negative coordinates");
+        string path=System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,Guid.NewGuid().ToString("N")+".tmp");
+        try {
+            var config=new Bindings(path);
+            Check(config.Tablet(screens)==null,"ambiguous tablets require selection");
+            config.Display=Bindings.ScreenKey(twin); config.Strict=true; config.ReturnPercent=45;
+            Check(config.Save() && config.Save(),"atomic binding update");
+            var loaded=new Bindings(path);
+            Check(loaded.Load() && loaded.Tablet(screens)==twin && loaded.Strict && loaded.ReturnPercent==45,"settings restored");
+            string data=System.IO.File.ReadAllText(path);
+            Check(!data.Contains("demo-") && !data.Contains("enabled"),"no device paths or consent stored");
+            screens.Remove(twin);
+            Check(loaded.Tablet(screens)==null,"unplugged tablet never falls back silently");
+        } finally { if(System.IO.File.Exists(path)) System.IO.File.Delete(path); }
+    }
+    static void LaunchGap() {
+        var health=new InputHealth();
+        health.Record(false,512,1000);
+        health.Record(false,512,1150);
+        Check(health.Check(1449,false)==null && health.Check(1450,false).Contains("移动") &&
+            health.RetireGap() && health.Check(3000,false)==null,"system-only movement gap can be reviewed once");
+        Check(!health.RetireGap(),"cannot consume same timeout twice");
+        health.Record(false,522,3000);
+        Check(health.Check(3450,false).Contains("滚轮") && health.RetireGap(),"no outstanding wheel replay");
+        health.Record(true,522,4000);
+        Check(health.Check(4350,false)!=null && health.RetireGap(),"opposite stream loss allows passive review");
+        health=new InputHealth();
+        health.Record(false,512,1000,true);
+        Check(health.Check(1450,true)!=null,"held drag triggers fail-open assessment");
+        var main=new Rectangle(0,0,2560,1440);
+        var tablet=new Rectangle(2560,0,1920,1200);
+        var s=new NativeSwitch(main,tablet,main.Location,new IntPtr(8));
+        health=new InputHealth();
+        foreach(int msg in new[]{513,514,513,514}) {
+            Check(!s.Filter(At(msg,200,120),0,0,1000,health),"native app launch delivery");
+        }
+        Check(health.Check(1450,false).Contains("按键") && health.RetireGap() && !health.PendingButtons &&
+            !s.MouseHeld && s.Transfers==0,"fully passed native double-click with missing raw reports");
+        foreach(int msg in new[]{513,514,516,517}) {
+            health=new InputHealth();
+            health.Record(false,msg,1000,false,false);
+            Check(health.Check(1500,false)!=null && !health.RetireGap(),"unverified button cannot reset");
+            health=new InputHealth();
+            health.Record(true,msg,1000);
+            Check(health.Check(1500,false)!=null && !health.RetireGap(),"unpaired raw button cannot reset");
+        }
+        health=new InputHealth();
+        s.Filter(At(513),0,0,1700,health);
+        s.Filter(At(514),0,0,1720,health);
+        Check(health.Check(2200,false)!=null && !health.RetireGap(),"withheld sequence cannot reset");
+        health=new InputHealth();
+        health.Record(false,513,1000,false,true);
+        health.Record(false,517,1020,false,true);
+        Check(health.Check(1600,false)!=null && !health.RetireGap(),"mismatched native pair");
+        var r=new LayoutReview("same");
+        var d=new Device {Handle=new IntPtr(8)};
+        var other=new Device {Handle=new IntPtr(8)};
+        r.Begin(1000,false,true);
+        d.Mouse(5,1,0,0,0,main.Size);
+        var a=new Point(100,100); var b=new Point(102,100);
+        Check(!r.Due(5000) && !r.Movement(d,d,1050,0,a,false) && !r.Movement(d,d,1200,150,a,false) &&
+            !r.Movement(d,d,1250,-1,a,false) && !r.Movement(other,d,1300,0,a,false),"discard stale, uncertain and other sources");
+        Check(!r.Movement(d,d,1310,0,a,false) && !r.Movement(d,d,1320,10,b,false),"queued duplicate cannot validate stream");
+        Check(!r.Movement(d,d,1370,0,a,false),"unchanged system cursor cannot validate stream");
+        d.Mouse(1,1,0,1024,120,main.Size);
+        Check(!r.Movement(d,d,1400,0,b,false),"wheel cannot count as evidence");
+        d.Mouse(1,1,0,0,0,main.Size);
+        Check(!r.Movement(d,d,1510,0,a,false) && r.Movement(d,d,1530,0,b,false) && !r.Due(1550) &&
+            r.Sample("same",1600)==ReviewResult.Wait,"new reports start two-phase verification");
+        Check(r.RetryUnavailable(1660) && r.WaitingMouse && !r.Due(2200),"desktop change invalidates mouse samples");
+        r.Cancel();
+        Check(!r.Movement(d,d,2300,0,b,false) && r.Sample("same",2400)==ReviewResult.Stop,"F10 never restarts after mouse gap");
+        r.Begin(3000,false,true);
+        r.Begin(32000);
+        Check(r.Expired(33000) && !r.Movement(d,d,33000,0,b,false),"bounded wait for mouse recovery");
+    }
+    static void Regression082() {
+        var main=new Rectangle(0,0,2560,1440);
+        var tablet=new Rectangle(2560,0,1920,1200);
+        var m=new Device {Handle=new IntPtr(5)};
+        var a=new Point(50,50); var b=new Point(150,50);
+        int sends=0;
+        using(var g=new Gate(tablet,false,Panel.SessionEnd,(key,down)=>{sends++;return true;}) {
+            Switch=new NativeSwitch(main,tablet,a,m.Handle) }) {
+            Check(!g.Switched(At(513,50,50),0,0,1000),"native press left to Windows");
+            Check(g.Health.Check(1461,true).Contains("按键 461ms") && g.PauseIdle(1461,true),
+                "461 ms native down gap enters fail-open review");
+            Check(g.Suspended && !g.Switched(At(514,50,50),0,0,1500) && sends==0,
+                "native release passes during suspension without simulated up");
+            Check(!g.Health.PendingButtons && g.Health.Check(5000,false)==null,"no stale native press in new session");
+        }
+        using(var g=new Gate(tablet,false,Panel.SessionEnd){Switch=new NativeSwitch(main,tablet,a,m.Handle)}) {
+            g.Switched(At(513,50,50),0,0,1000);
+            g.Health.Record(true,513,1001);
+            g.Switched(At(514,50,50),0,0,1010);
+            Check(g.Health.Check(1471,false)!=null && g.PauseIdle(1471,true),"native system release can yield");
+        }
+        using(var g=new Gate(tablet,false,Panel.SessionEnd){Switch=new NativeSwitch(main,tablet,a,m.Handle)}) {
+            g.Health.Record(true,512,1000);
+            g.Health.Record(true,512,1120);
+            Check(g.Health.Check(1359,false).Contains("移动 359ms") && g.PauseIdle(1359,true) && g.Suspended,
+                "359 ms raw movement gap enters fail-open review");
+        }
+        foreach(bool raw in new[]{false,true}) {
+            var h=new InputHealth();
+            h.Record(raw,512,1000,false);
+            h.Record(false,513,1300,false,true);
+            h.Record(true,513,1301);
+            Check(h.Check(1461,true)==null && h.IgnoredBursts==1,"later button does not turn idle move into a drag");
+        }
+        using(var g=new Gate(tablet,false,Panel.SessionEnd){Switch=new NativeSwitch(main,tablet,a,m.Handle)}) {
+            g.Switched(At(513),0,0,1000);
+            Check(g.Health.Check(1461,true)!=null && !g.PauseIdle(1461,true),"withheld press cannot take native recovery");
+        }
+        using(var g=new Gate(tablet,false,Panel.SessionEnd){Switch=new NativeSwitch(main,tablet,a,m.Handle)}) {
+            g.Switch.Contact(true,1000,true);
+            g.Health.Record(true,512,1000); g.Health.Record(true,512,1120);
+            Check(g.Health.Check(1359,false)!=null && !g.PauseIdle(1359,true),"no auto-rearm from active stroke");
+        }
+        var r=new LayoutReview("stable");
+        m.Mouse(3,0,0,0,0,main.Size);
+        r.Begin(1000,false,true,2);
+        Check(!r.Movement(m,m,1200,0,a,true) && !r.Movement(m,m,1320,0,a,false) &&
+              !r.Movement(m,m,1350,0,b,false) && r.Movement(m,m,1450,0,b,false),"wait for release and fresh motion");
+        Check(r.Sample("stable",1510)==ReviewResult.Wait && !r.Movement(m,m,1530,0,b,true) &&
+            r.WaitingMouse && !r.Due(1800),"new button cancels pending rearm");
+        var limit=new GapLimit();
+        Check(limit.Allow(1000) && limit.Allow(2000) && limit.Allow(3000) && !limit.Allow(30999) &&
+            limit.Allow(31000) && limit.Attempts==1,"bounded recovery attempts with fixed window");
+    }
     static void Model() {
+        Regression082();
+        LaunchGap();
+        DesktopRecovery();
+        RememberRules();
+        BindingsAndPens();
+        LayoutAndPause();
+        SessionChecks();
+        Stability();
         ClickRecovery();
+        MenuContention();
+        TransferSafety();
         // Classic System.Drawing interprets ICO's 0 width (256) as a small frame.
         // Ask the same Windows extractor as the shell for the large PNG resource.
         IntPtr large;
@@ -254,7 +794,7 @@ internal static class DualTests {
         using(var unlimited=new Gate(new Rectangle(2560,0,1920,1200),false,Panel.SessionEnd){ Reverse=true }) {
             Check(unlimited.Physical(512,0,0,Sample.Now+60001),"still enabled beyond one minute");
             Check(unlimited.Physical(512,0,0,Sample.Now+86400000L),"no session deadline after one day");
-            unlimited.Fault=true;
+            unlimited.Fail("test");
             Check(!unlimited.Physical(512,0,0,Sample.Now+86400001L),"fault still opens unlimited session");
         }
         WindowOwnership();
@@ -495,21 +1035,62 @@ internal static class DualTests {
             Check(panel.Visible && panel.WindowState==FormWindowState.Normal && panel.Handle==handle,"restore panel from tray");
             tray.SetRunning(true); Application.DoEvents();
             var badge=tray.Badge;
+            tray.SetReview(true,true);
+            Check(badge.StateText.Contains("请移动鼠标"),"signal recovery prompt");
+            tray.SetReview(true);
+            Check(!tray.Menu.Items[5].Enabled && badge.StateText.Contains("原生输入"),"review indicator and export interlock");
+            tray.SetReview(false);
+            Check(badge.StateText=="双光标运行中","return from review");
             Check(badge.Visible && badge.TopMost && !badge.ShowInTaskbar &&
                 Screen.PrimaryScreen.WorkingArea.Contains(badge.Bounds),"topmost badge stays inside primary desktop");
             tray.SetRunning(true);
             Check(tray.Badge==badge && tray.Menu.Items[1].Enabled,"single badge per session");
+            badge.SetProtection(false,true);
+            Check(badge.StateText.Contains("转交暂停"),"paused handoff remains visible");
+            badge.SetProtection(true,true);
+            Check(badge.StateText.Contains("落笔保护"),"drawing takes precedence over handoff pause");
+            badge.SetProtection(false,false);
+            Check(badge.StateText=="双光标运行中","badge restores live status");
             SendMessage(handle,0x112,new IntPtr(0xf060),IntPtr.Zero); Application.DoEvents();
             Check(!panel.Visible && badge.Visible && tray.Visible,"close leaves running indicator intact");
             TrayClickThrough(badge);
             tray.Menu.Items[1].PerformClick(); Application.DoEvents();
             Check(badge.IsDisposed && tray.Badge==null && !tray.Menu.Items[1].Enabled && tray.Visible,"stop removes indicator only");
-            tray.SetRunning(true); Application.DoEvents();
+            Check(tray.Menu.Items[5].Enabled,"stopped diagnostic export");
+            tray.SetRunning(true,true); Application.DoEvents();
             var second=tray.Badge;
+            Check(second.StateText.Contains("先移动"),"passive reminder visible");
+            second.SetProtection(true);
+            Check(second.StateText.Contains("请抬笔"),"passive reminder avoids claiming clicks blocked");
             tray.Menu.Items[3].PerformClick(); Application.DoEvents();
             Check(panel.IsDisposed && second.IsDisposed && panel.Tray==null,"quit from tray disposes panel and badge");
         }
         Console.WriteLine("PASS tray close / restore / stop / exit and badge click-through");
+    }
+    static void CancelReviewWindow() {
+        // Seed only a paused session on an isolated preview window. No hook,
+        // timer, hotkey registration, real raw device or global key input.
+        using(var panel=new Panel(true)) {
+            panel.Show(); Application.DoEvents();
+            var tablet=new Rectangle(2560,0,1920,1200);
+            using(var gate=new Gate(tablet,false,Panel.SessionEnd)) {
+                gate.Switch=new NativeSwitch(new Rectangle(0,0,2560,1440),tablet,new Point(5,5),new IntPtr(9));
+                var review=new LayoutReview("initial");
+                review.Begin(1000);
+                Check(gate.PauseIdle(1000) && review.Sample("initial",1200)==ReviewResult.Wait,"paused before second sample");
+                var flags=System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance;
+                Func<string,System.Reflection.FieldInfo> field=name=>typeof(Panel).GetField(name,flags);
+                field("review").SetValue(panel,review);
+                field("gate").SetValue(panel,gate);
+                field("hot").SetValue(panel,true);
+                int id=(int)typeof(Panel).GetField("HotId",
+                    System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static).GetRawConstantValue();
+                SendMessage(panel.Handle,0x312,new IntPtr(id),new IntPtr(0x790003));
+                Check(!review.Active && field("gate").GetValue(panel)==null && !((bool)field("hot").GetValue(panel)),
+                    "F10 message retires suspended session");
+                Check(review.Sample("initial",1400)==ReviewResult.Stop,"late sample after F10 cannot resume");
+            }
+        }
     }
     static void ExitShortcut() {
         // Register briefly on an isolated test panel. Deliver WM_HOTKEY to our own
@@ -552,6 +1133,22 @@ internal static class DualTests {
         }
         Model();
         if(Array.IndexOf(args,"--windows")<0) return;
+        Check(!String.IsNullOrEmpty(DisplayState.Active()),"active desktop display paths");
+        var displays=MonitorInfo.Enumerate();
+        Check(displays.Count>0 && displays.TrueForAll(s=>s.Scale>0 && !String.IsNullOrEmpty(s.InterfacePath)),
+            "monitor identity and scale readable");
+        var tablet=displays.Find(s=>s.Tablet && !s.Main);
+        if(tablet!=null) using(var reader=new Reader()) {
+            var mouse=new Device {Handle=new IntPtr(10)};
+            reader.Devices.Add(mouse.Handle,mouse);
+            Func<string> read=()=>DisplayState.Capture(Screen.PrimaryScreen.Bounds,tablet.Area,reader,mouse);
+            var original=read();
+            Check(original!=null && original==read(),"unchanged primary and tablet paths");
+            reader.Devices.Add(new IntPtr(11),new Device {Handle=new IntPtr(11),Pen=true});
+            Check(original!=read(),"pen identity set changed");
+            reader.Devices[mouse.Handle]=new Device {Handle=mouse.Handle};
+            Check(read()==null,"mouse handle reuse rejected");
+        } else Console.WriteLine("SKIP no extended tablet monitor");
         Application.EnableVisualStyles();
         using(var f=new TestTarget { TopMost=true,ShowInTaskbar=false,StartPosition=FormStartPosition.Manual,
                 Location=new Point(Screen.PrimaryScreen.Bounds.Width/2-150,Screen.PrimaryScreen.Bounds.Height/2-90),ClientSize=new Size(300,180),Text="雪玉纱 · 自测窗口" }) {
@@ -625,6 +1222,11 @@ internal static class DualTests {
         RealControls();
         CaptionWindows();
         TrayWindows();
+        using(var panel=new Panel(true)) {
+            panel.Show(); Application.DoEvents();
+            panel.VerifyPanel(Check);
+        }
+        CancelReviewWindow();
         ExitShortcut();
         Console.WriteLine("PASS "+n+" total");
     }
